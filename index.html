@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AR 虚拟沙发 - 手势拖拽</title>
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #000;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        }
+        #app {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+        #ar-button {
+            position: absolute;
+            left: 50%;
+            bottom: 30px;
+            transform: translateX(-50%);
+            padding: 14px 28px;
+            background: rgba(0, 120, 215, 0.9);
+            color: #fff;
+            border: none;
+            border-radius: 28px;
+            font-size: 16px;
+            font-weight: 600;
+            letter-spacing: 1px;
+            cursor: pointer;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+            z-index: 10;
+            transition: background 0.2s;
+        }
+        #ar-button:hover {
+            background: rgba(0, 150, 245, 1);
+        }
+        #ar-button:disabled {
+            background: #555;
+            cursor: not-allowed;
+        }
+        #tip {
+            position: absolute;
+            left: 50%;
+            top: 20px;
+            transform: translateX(-50%);
+            padding: 10px 18px;
+            background: rgba(0, 0, 0, 0.55);
+            color: #fff;
+            border-radius: 20px;
+            font-size: 14px;
+            z-index: 10;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.4s;
+        }
+        #tip.visible {
+            opacity: 1;
+        }
+        #loading {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            transform: translate(-50%, -50%);
+            color: #fff;
+            font-size: 16px;
+            z-index: 10;
+            display: none;
+        }
+        #loading.visible {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <div id="app">
+        <canvas id="scene-canvas"></canvas>
+        <button id="ar-button">启动 AR</button>
+        <div id="tip">单指拖拽可移动沙发</div>
+        <div id="loading">加载模型中…</div>
+    </div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { ARButton } from 'three/addons/webxr/ARButton.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+        const SOFA_MODEL_URL = 'https://threejs.org/examples/models/gltf/DamagedHelmet/glTF/DamagedHelmet.gltf';
+
+        class CollisionController {
+            constructor() {
+                this.colliders = [];
+                this.enabled = true;
+                this.debug = false;
+                this.scene = null;
+                this._debugMeshes = [];
+                this._raycaster = new THREE.Raycaster();
+                this._planeHit = new THREE.Vector3();
+            }
+
+            init(scene) {
+                this.scene = scene;
+            }
+
+            addFloor(y = 0) {
+                const normal = new THREE.Vector3(0, 1, 0);
+                const collider = {
+                    type: 'plane',
+                    normal,
+                    plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, new THREE.Vector3(0, y, 0)),
+                    size: 40,
+                };
+                this.colliders.push(collider);
+                if (this.debug) this._buildDebugMesh(collider, 0x00ffff);
+                return collider;
+            }
+
+            addWall(position, normal, size = 10) {
+                const collider = {
+                    type: 'plane',
+                    normal: normal.clone().normalize(),
+                    plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, position),
+                    size,
+                };
+                this.colliders.push(collider);
+                if (this.debug) this._buildDebugMesh(collider, 0xff00ff);
+                return collider;
+            }
+
+            removeAll() {
+                for (const m of this._debugMeshes) this.scene.remove(m);
+                this._debugMeshes = [];
+                this.colliders = [];
+            }
+
+            _buildDebugMesh(collider, color) {
+                const geo = new THREE.PlaneGeometry(collider.size || 10, collider.size || 10);
+                const mat = new THREE.MeshBasicMaterial({
+                    color,
+                    wireframe: true,
+                    side: THREE.DoubleSide,
+                    transparent: true,
+                    opacity: 0.25,
+                });
+                const mesh = new THREE.Mesh(geo, mat);
+                const quat = new THREE.Quaternion().setFromUnitVectors(
+                    new THREE.Vector3(0, 0, 1),
+                    collider.normal
+                );
+                mesh.quaternion.copy(quat);
+                const d = -collider.plane.constant;
+                mesh.position.copy(collider.normal.clone().multiplyScalar(d));
+                this.scene.add(mesh);
+                this._debugMeshes.push(mesh);
+                collider.mesh = mesh;
+            }
+
+            setDebug(enabled) {
+                this.debug = enabled;
+                for (const c of this.colliders) {
+                    if (enabled && !c.mesh) {
+                        this._buildDebugMesh(c, c.normal.y === 1 ? 0x00ffff : 0xff00ff);
+                    } else if (!enabled && c.mesh) {
+                        this.scene.remove(c.mesh);
+                        c.mesh.geometry.dispose();
+                        c.mesh.material.dispose();
+                        const idx = this._debugMeshes.indexOf(c.mesh);
+                        if (idx !== -1) this._debugMeshes.splice(idx, 1);
+                        c.mesh = null;
+                    }
+                }
+            }
+
+            resolveWithRaycast(obj, halfExtents) {
+                if (!this.enabled) return;
+                const center = obj.position;
+
+                for (const collider of this.colliders) {
+                    this._raycaster.set(center, collider.normal.clone().negate());
+                    const hit = this._raycaster.ray.intersectPlane(collider.plane, this._planeHit);
+                    if (!hit) continue;
+
+                    const distToPlane = center.distanceTo(this._planeHit);
+                    const signedToPlane = collider.normal.dot(
+                        this._planeHit.clone().sub(center)
+                    );
+                    const projected = Math.abs(
+                        halfExtents.x * collider.normal.x +
+                        halfExtents.y * collider.normal.y +
+                        halfExtents.z * collider.normal.z
+                    );
+
+                    if (signedToPlane > 0 && distToPlane < projected) {
+                        const penetration = projected - distToPlane;
+                        center.addScaledVector(collider.normal, penetration);
+                    } else if (signedToPlane <= 0) {
+                        const penetration = projected + distToPlane;
+                        center.addScaledVector(collider.normal, penetration);
+                    }
+                }
+            }
+        }
+
+        const collision = new CollisionController();
+
+        const canvas = document.getElementById('scene-canvas');
+        const loadingEl = document.getElementById('loading');
+        const tipEl = document.getElementById('tip');
+
+        const scene = new THREE.Scene();
+
+        const camera = new THREE.PerspectiveCamera(
+            70,
+            window.innerWidth / window.innerHeight,
+            0.01,
+            100
+        );
+        camera.position.set(0, 0, 2);
+
+        const renderer = new THREE.WebGLRenderer({
+            canvas,
+            antialias: true,
+            alpha: true,
+        });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.xr.enabled = true;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.0;
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+        const pmremGenerator = new THREE.PMREMGenerator(renderer);
+        scene.environment = pmremGenerator.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+        dirLight.position.set(3, 5, 2);
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.set(2048, 2048);
+        dirLight.shadow.camera.near = 0.5;
+        dirLight.shadow.camera.far = 30;
+        dirLight.shadow.camera.left = -8;
+        dirLight.shadow.camera.right = 8;
+        dirLight.shadow.camera.top = 8;
+        dirLight.shadow.camera.bottom = -8;
+        dirLight.shadow.bias = -0.0005;
+        dirLight.shadow.normalBias = 0.02;
+        scene.add(dirLight);
+
+        const shadowReceiver = new THREE.Mesh(
+            new THREE.PlaneGeometry(30, 30),
+            new THREE.ShadowMaterial({ opacity: 0.4 })
+        );
+        shadowReceiver.rotation.x = -Math.PI / 2;
+        shadowReceiver.receiveShadow = true;
+        shadowReceiver.visible = false;
+        scene.add(shadowReceiver);
+
+        collision.init(scene);
+        collision.addFloor(0);
+        collision.addWall(new THREE.Vector3(0, 1.5, -5), new THREE.Vector3(0, 0, 1), 20);
+        collision.addWall(new THREE.Vector3(0, 1.5, 5), new THREE.Vector3(0, 0, -1), 20);
+        collision.addWall(new THREE.Vector3(-5, 1.5, 0), new THREE.Vector3(1, 0, 0), 20);
+        collision.addWall(new THREE.Vector3(5, 1.5, 0), new THREE.Vector3(-1, 0, 0), 20);
+
+        const reticle = new THREE.Mesh(
+            new THREE.RingGeometry(0.08, 0.1, 32),
+            new THREE.MeshBasicMaterial({ color: 0x00ff88, side: THREE.DoubleSide })
+        );
+        reticle.rotation.x = -Math.PI / 2;
+        reticle.visible = false;
+        scene.add(reticle);
+
+        let sofa = null;
+        let sofaHalfExtents = new THREE.Vector3(0.3, 0.3, 0.3);
+        let placed = false;
+        let floorY = 0;
+
+        loadingEl.classList.add('visible');
+        const loader = new GLTFLoader();
+        loader.load(
+            SOFA_MODEL_URL,
+            (gltf) => {
+                sofa = gltf.scene;
+                sofa.traverse((child) => {
+                    if (child.isMesh) {
+                        child.castShadow = true;
+                        child.receiveShadow = true;
+                    }
+                });
+                sofa.scale.setScalar(0.5);
+                sofa.updateMatrixWorld(true);
+                sofa.visible = false;
+                scene.add(sofa);
+                const bbox = new THREE.Box3().setFromObject(sofa);
+                const size = new THREE.Vector3();
+                bbox.getSize(size);
+                sofaHalfExtents.copy(size).multiplyScalar(0.5);
+                if (sofaHalfExtents.y < 0.01) sofaHalfExtents.y = 0.3;
+                loadingEl.classList.remove('visible');
+                tipEl.textContent = '点击屏幕放置沙发，单指拖拽移动，阴影随光照投射';
+                tipEl.classList.add('visible');
+            },
+            (xhr) => {
+                if (xhr.total) {
+                    const percent = ((xhr.loaded / xhr.total) * 100).toFixed(0);
+                    loadingEl.textContent = `加载模型中… ${percent}%`;
+                }
+            },
+            (err) => {
+                console.error('模型加载失败:', err);
+                loadingEl.textContent = '模型加载失败';
+            }
+        );
+
+        const raycaster = new THREE.Raycaster();
+        const hitPoint = new THREE.Vector3();
+        let dragging = false;
+        const dragPlane = new THREE.Plane();
+        const dragOffset = new THREE.Vector3();
+        const intersection = new THREE.Vector3();
+
+        const controller = renderer.xr.getController(0);
+        controller.addEventListener('selectstart', onSelectStart);
+        controller.addEventListener('selectend', onSelectEnd);
+        scene.add(controller);
+
+        function onSelectStart() {
+            if (!sofa) return;
+
+            const inputSource = controller.userData.inputSource;
+            if (!inputSource || !inputSource.targetRayMode) return;
+
+            if (inputSource.targetRayMode === 'screen') {
+                const frame = renderer.xr.getFrame();
+                const refSpace = renderer.xr.getReferenceSpace();
+                if (!frame || !refSpace) return;
+
+                if (!placed) {
+                    if (reticle.visible) {
+                        sofa.position.copy(reticle.position);
+                        collision.resolveWithRaycast(sofa, sofaHalfExtents);
+                        sofa.visible = true;
+                        placed = true;
+                        tipEl.textContent = '单指拖拽可移动沙发';
+                    }
+                } else {
+                    raycaster.setFromXRController(controller);
+                    const hits = raycaster.intersectObject(sofa, true);
+                    if (hits.length > 0) {
+                        dragging = true;
+                        hitPoint.copy(hits[0].point);
+
+                        const normal = new THREE.Vector3(0, 1, 0);
+                        dragPlane.setFromNormalAndCoplanarPoint(normal, sofa.position);
+                        dragOffset.copy(sofa.position).sub(hits[0].point);
+                    }
+                }
+            }
+        }
+
+        function onSelectEnd() {
+            dragging = false;
+        }
+
+        renderer.setAnimationLoop((timestamp, frame) => {
+            if (!frame) return;
+
+            const inputSource = Array.from(frame.session.inputSources).find(
+                (s) => s.targetRayMode === 'screen'
+            );
+
+            if (inputSource) {
+                const hitTestSource = controller.userData.hitTestSource;
+                if (hitTestSource) {
+                    const hitTestResults = frame.getHitTestResults(hitTestSource);
+                    if (hitTestResults.length > 0) {
+                        const hit = hitTestResults[0];
+                        const pose = hit.getPose(renderer.xr.getReferenceSpace());
+                        if (pose) {
+                            reticle.visible = true;
+                            reticle.matrix.fromArray(pose.transform.matrix);
+                            reticle.matrix.decompose(reticle.position, reticle.quaternion, reticle.scale);
+                            floorY = reticle.position.y;
+                            shadowReceiver.visible = true;
+                            shadowReceiver.position.set(
+                                placed ? sofa.position.x : reticle.position.x,
+                                floorY - 0.001,
+                                placed ? sofa.position.z : reticle.position.z
+                            );
+                        }
+                    } else {
+                        reticle.visible = false;
+                        shadowReceiver.visible = placed;
+                    }
+                }
+            }
+
+            if (dragging && placed && sofa) {
+                raycaster.setFromXRController(controller);
+                if (raycaster.ray.intersectPlane(dragPlane, intersection)) {
+                    sofa.position.copy(intersection).add(dragOffset);
+                    collision.resolveWithRaycast(sofa, sofaHalfExtents);
+                    shadowReceiver.position.x = sofa.position.x;
+                    shadowReceiver.position.z = sofa.position.z;
+                }
+            }
+
+            renderer.render(scene, camera);
+        });
+
+        renderer.xr.addEventListener('sessionstart', async () => {
+            const session = renderer.xr.getSession();
+            const viewerSpace = await session.requestReferenceSpace('viewer');
+            const hitTestSource = await session.requestHitTestSource({ space: viewerSpace });
+            controller.userData.hitTestSource = hitTestSource;
+            tipEl.classList.add('visible');
+        });
+
+        renderer.xr.addEventListener('sessionend', () => {
+            tipEl.classList.remove('visible');
+        });
+
+        const arButton = document.getElementById('ar-button');
+        ARButton.convertToARButton(arButton, renderer, {
+            requiredFeatures: ['hit-test', 'local-floor'],
+            optionalFeatures: ['dom-overlay'],
+        });
+
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'd' || e.key === 'D') {
+                collision.setDebug(!collision.debug);
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
